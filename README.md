@@ -210,6 +210,12 @@ output file as a new successful result after a timeout.
 ./scan.sh --help
 ```
 
+- `--source` (default `auto`) selects the passive hostname source:
+  `auto`, `shodan`, `certspotter`, `anubis`, `hackertarget`, or `crtsh`.
+  In `auto` mode, Recons101x queries Shodan CTL first and automatically falls
+  back to CertSpotter, AnubisDB, HackerTarget, and crt.sh if an upstream source
+  times out, returns an error, or serves an empty cached response. The actual
+  provider used is recorded in the JSON `source` field.
 - `--workers` (default `10`) bounds combined per-host DNS -> TCP -> HTTP workers.
   HTTP checks need not wait for all DNS lookups; DNS-failed names skip probes.
   Result ordering is unchanged.

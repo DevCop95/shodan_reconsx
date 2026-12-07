@@ -808,5 +808,127 @@ class ScanTests(NetworkIsolatedTests):
         self.fetch_hostnames.assert_not_called()
 
 
+class FallbackSourceTests(NetworkIsolatedTests):
+    def _mock_response(self, payload: bytes, headers: dict[str, str] | None = None, status: int = 200):
+        response = mock.MagicMock()
+        response.__enter__.return_value = response
+        response.headers = headers or {}
+        response.status = status
+        response.read.return_value = payload
+        return response
+
+    def test_cached_empty_cloudflare_response_is_not_retried(self):
+        empty_cached = self._mock_response(b"", headers={"cf-cache-status": "HIT"}, status=200)
+        with mock.patch("recons101x.urllib.request.urlopen", return_value=empty_cached) as open_url, \
+                mock.patch("recons101x.time.sleep") as sleep:
+            with self.assertRaisesRegex(RuntimeError, "cf-cache-status: HIT"):
+                recons101x.fetch_json("https://ctl.shodan.io/test", timeout=5, retries=3)
+        open_url.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_auto_falls_back_from_shodan_to_certspotter(self):
+        shodan_empty = self._mock_response(b"", headers={"cf-cache-status": "HIT"})
+        certspotter_ok = self._mock_response(
+            json.dumps([
+                {"dns_names": ["*.api.example.com", "www.example.com", "other.org"]},
+            ]).encode("utf-8")
+        )
+        used: list[str] = []
+        errors: list[tuple[str, str]] = []
+        with mock.patch(
+            "recons101x.urllib.request.urlopen", side_effect=[shodan_empty, certspotter_ok]
+        ) as open_url:
+            hostnames = recons101x.fetch_hostnames(
+                "example.com",
+                timeout=15,
+                retries=2,
+                source="auto",
+                used_source=used,
+                fallback_errors=errors,
+            )
+        self.assertEqual(hostnames, ["api.example.com", "www.example.com"])
+        self.assertEqual(used, ["certspotter"])
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0][0], "shodan")
+        self.assertEqual(open_url.call_count, 2)
+
+    def test_auto_falls_back_through_certspotter_403_to_anubis(self):
+        shodan_timeout = TimeoutError("timed out")
+        certspotter_403 = urllib.error.HTTPError(
+            "https://api.certspotter.com/", 403, "Forbidden", {}, None
+        )
+        anubis_ok = self._mock_response(
+            json.dumps(["sub.example.com", "www.example.com"]).encode("utf-8")
+        )
+        used: list[str] = []
+        with mock.patch(
+            "recons101x.urllib.request.urlopen",
+            side_effect=[shodan_timeout, certspotter_403, anubis_ok],
+        ):
+            hostnames = recons101x.fetch_hostnames(
+                "example.com", timeout=15, retries=2, source="auto", used_source=used
+            )
+        self.assertEqual(hostnames, ["sub.example.com", "www.example.com"])
+        self.assertEqual(used, ["anubis"])
+
+    def test_hackertarget_error_falls_back_to_crtsh(self):
+        ht_error = self._mock_response(b"API count exceeded - Increase Quota with Membership")
+        crtsh_ok = self._mock_response(
+            json.dumps([
+                {"name_value": "a.example.com\n*.b.example.com", "common_name": "example.com"}
+            ]).encode("utf-8")
+        )
+        used: list[str] = []
+        with mock.patch(
+            "recons101x.urllib.request.urlopen",
+            side_effect=[
+                TimeoutError("shodan down"),
+                TimeoutError("cs down"),
+                TimeoutError("anubis down"),
+                ht_error,
+                crtsh_ok,
+            ],
+        ):
+            hostnames = recons101x.fetch_hostnames(
+                "example.com", timeout=5, retries=0, source="auto", used_source=used
+            )
+        self.assertEqual(hostnames, ["a.example.com", "b.example.com", "example.com"])
+        self.assertEqual(used, ["crtsh"])
+
+    def test_explicit_shodan_source_does_not_fallback(self):
+        with mock.patch(
+            "recons101x.urllib.request.urlopen", side_effect=TimeoutError("shodan down")
+        ) as open_url:
+            with self.assertRaisesRegex(RuntimeError, "shodan down"):
+                recons101x.fetch_hostnames("example.com", timeout=5, retries=0, source="shodan")
+        open_url.assert_called_once()
+
+    def test_scan_records_fallback_source_and_demotes_failed_source(self):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        shodan_empty = self._mock_response(b"", headers={"cf-cache-status": "HIT"})
+        cs_first = self._mock_response(
+            json.dumps([{"dns_names": ["a.example.com"]}]).encode("utf-8")
+        )
+        cs_second = self._mock_response(
+            json.dumps([{"dns_names": ["b.example.org"]}]).encode("utf-8")
+        )
+        with mock.patch("recons101x._enable_windows_ansi"), \
+                mock.patch(
+                    "recons101x.urllib.request.urlopen",
+                    side_effect=[shodan_empty, cs_first, cs_second],
+                ) as open_url, \
+                contextlib.redirect_stdout(stdout), \
+                contextlib.redirect_stderr(stderr):
+            code = recons101x.main(["example.com", "example.org", "--format", "json"])
+        self.assertEqual(code, 0)
+        # Second domain should go straight to CertSpotter without hitting Shodan again.
+        self.assertEqual(open_url.call_count, 3)
+        payload = json.loads(stdout.getvalue())
+        self.assertEqual(payload[0]["source"], "CertSpotter")
+        self.assertEqual(payload[1]["source"], "CertSpotter")
+        self.assertIn("Shodan CTL unavailable for example.com; using CertSpotter", stderr.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

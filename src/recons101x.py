@@ -33,7 +33,24 @@ from typing import Iterable
 DOMAIN_API_URL = "https://ctl.shodan.io/api/v1/domain/{domain}"
 HOSTNAMES_API_URL = "https://ctl.shodan.io/api/v1/domain/{domain}/hostnames"
 CERT_API_URL = "https://ctl.shodan.io/api/v1/cert/{sha256}"
+CERTSPOTTER_API_URL = (
+    "https://api.certspotter.com/v1/issuances"
+    "?domain={domain}&include_subdomains=true&expand=dns_names"
+)
+ANUBIS_API_URL = "https://anubisdb.com/anubis/subdomains/{domain}"
+HACKERTARGET_API_URL = "https://api.hackertarget.com/hostsearch/?q={domain}"
+CRTSH_API_URL = "https://crt.sh/?q=%25.{domain}&output=json"
 API_URL = HOSTNAMES_API_URL  # Backwards-compatible name for integrations.
+FALLBACK_SOURCES = ("shodan", "certspotter", "anubis", "hackertarget", "crtsh")
+SOURCE_CHOICES = ("auto", *FALLBACK_SOURCES)
+SOURCE_LABELS = {
+    "shodan": "Shodan CTL",
+    "certspotter": "CertSpotter",
+    "anubis": "AnubisDB",
+    "hackertarget": "HackerTarget",
+    "crtsh": "crt.sh",
+}
+AUTO_PRIMARY_TIMEOUT_CAP = 6.0
 __version__ = "1.2.0"
 LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$", re.IGNORECASE)
@@ -126,21 +143,153 @@ def filter_hostnames(items: Iterable[str], domain: str) -> tuple[list[str], int]
     return sorted(valid), skipped
 
 
-def fetch_hostnames(
-    domain: str,
-    timeout: float,
-    retries: int,
-    skipped: list[int] | None = None,
-) -> list[str]:
+class _NonRetryableResponseError(ValueError):
+    """Response failure that will not improve on immediate retry (e.g., cached empty body)."""
+
+
+def _get_header_ci(headers: object, name: str) -> str | None:
+    if headers is None:
+        return None
+    if hasattr(headers, "get"):
+        value = headers.get(name)
+        if isinstance(value, str):
+            return value
+    if hasattr(headers, "items"):
+        target = name.lower()
+        for key, value in headers.items():
+            if isinstance(key, str) and key.lower() == target and isinstance(value, str):
+                return value
+    return None
+
+
+def _fetch_shodan_raw_hostnames(domain: str, timeout: float, retries: int) -> list[str]:
     payload = fetch_json(
         HOSTNAMES_API_URL.format(domain=domain), timeout=timeout, retries=retries
     )
     if not isinstance(payload, list) or not all(isinstance(item, str) for item in payload):
         raise RuntimeError(f"could not query {domain}: unexpected API response")
-    hostnames, skipped_count = filter_hostnames(payload, domain)
-    if skipped is not None:
-        skipped.append(skipped_count)
-    return hostnames
+    return payload
+
+
+def _fetch_certspotter_raw_hostnames(domain: str, timeout: float, retries: int) -> list[str]:
+    payload = fetch_json(
+        CERTSPOTTER_API_URL.format(domain=domain), timeout=timeout, retries=retries
+    )
+    if not isinstance(payload, list):
+        raise RuntimeError(f"could not query {domain} via CertSpotter: unexpected API response")
+    names: list[str] = []
+    for entry in payload:
+        if not isinstance(entry, dict):
+            continue
+        dns_names = entry.get("dns_names")
+        if isinstance(dns_names, list):
+            names.extend(item for item in dns_names if isinstance(item, str))
+    return names
+
+
+def _fetch_anubis_raw_hostnames(domain: str, timeout: float, retries: int) -> list[str]:
+    payload = fetch_json(
+        ANUBIS_API_URL.format(domain=domain), timeout=timeout, retries=retries
+    )
+    if not isinstance(payload, list) or not all(isinstance(item, str) for item in payload):
+        raise RuntimeError(f"could not query {domain} via AnubisDB: unexpected API response")
+    return payload
+
+
+def _fetch_hackertarget_raw_hostnames(domain: str, timeout: float, retries: int) -> list[str]:
+    text = fetch_text(
+        HACKERTARGET_API_URL.format(domain=domain),
+        timeout=timeout,
+        retries=retries,
+        accept="text/plain",
+    )
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return []
+    first_lower = lines[0].lower()
+    if "," not in lines[0] and (
+        first_lower.startswith("error")
+        or "api count exceeded" in first_lower
+        or "invalid" in first_lower
+    ):
+        raise RuntimeError(f"could not query {domain} via HackerTarget: {lines[0]}")
+    if len(lines) == 1 and "," not in lines[0] and "no dns" in first_lower:
+        return []
+    return [line.split(",", 1)[0].strip() for line in lines if "," in line]
+
+
+def _fetch_crtsh_raw_hostnames(domain: str, timeout: float, retries: int) -> list[str]:
+    payload = fetch_json(
+        CRTSH_API_URL.format(domain=domain), timeout=timeout, retries=retries
+    )
+    if not isinstance(payload, list):
+        raise RuntimeError(f"could not query {domain} via crt.sh: unexpected API response")
+    names: list[str] = []
+    for entry in payload:
+        if not isinstance(entry, dict):
+            continue
+        for key in ("name_value", "common_name"):
+            value = entry.get(key)
+            if isinstance(value, str):
+                names.extend(part.strip() for part in value.splitlines() if part.strip())
+    return names
+
+
+HOSTNAME_FETCHERS = {
+    "shodan": _fetch_shodan_raw_hostnames,
+    "certspotter": _fetch_certspotter_raw_hostnames,
+    "anubis": _fetch_anubis_raw_hostnames,
+    "hackertarget": _fetch_hackertarget_raw_hostnames,
+    "crtsh": _fetch_crtsh_raw_hostnames,
+}
+
+
+def fetch_hostnames(
+    domain: str,
+    timeout: float,
+    retries: int,
+    skipped: list[int] | None = None,
+    source: str = "auto",
+    source_order: tuple[str, ...] | None = None,
+    used_source: list[str] | None = None,
+    fallback_errors: list[tuple[str, str]] | None = None,
+) -> list[str]:
+    if source == "auto":
+        candidates = source_order or FALLBACK_SOURCES
+    elif source in HOSTNAME_FETCHERS:
+        candidates = (source,)
+    else:
+        raise ValueError(f"unsupported source: {source!r}")
+
+    failures: list[tuple[str, str]] = []
+    for index, candidate in enumerate(candidates):
+        is_last = index == len(candidates) - 1
+        candidate_retries = retries if (source != "auto" or is_last) else 0
+        candidate_timeout = (
+            min(timeout, AUTO_PRIMARY_TIMEOUT_CAP)
+            if (source == "auto" and not is_last)
+            else timeout
+        )
+        try:
+            raw_items = HOSTNAME_FETCHERS[candidate](
+                domain, candidate_timeout, candidate_retries
+            )
+        except RuntimeError as exc:
+            failures.append((candidate, str(exc)))
+            if fallback_errors is not None:
+                fallback_errors.append((candidate, str(exc)))
+            continue
+        hostnames, skipped_count = filter_hostnames(raw_items, domain)
+        if skipped is not None:
+            skipped.append(skipped_count)
+        if used_source is not None:
+            used_source.append(candidate)
+        return hostnames
+
+    if len(failures) == 1:
+        raise RuntimeError(failures[0][1])
+    summary = "; ".join(f"{SOURCE_LABELS[name]}: {err}" for name, err in failures)
+    raise RuntimeError(f"all passive sources failed for {domain} ({summary})")
 
 
 def retry_delay(error: Exception, attempt: int) -> float:
@@ -172,8 +321,66 @@ def retryable_http_error(error: urllib.error.HTTPError) -> bool:
     return error.code in {408, 425, 429} or 500 <= error.code <= 599
 
 
+def _read_response_text(response: object) -> str:
+    raw = response.read()
+    headers = getattr(response, "headers", None)
+    encoding = _get_header_ci(headers, "Content-Encoding")
+    if isinstance(encoding, str) and encoding.lower() == "gzip" and raw:
+        raw = gzip.decompress(raw)
+    if not raw or not raw.strip():
+        status = getattr(response, "status", 200)
+        cf_cache = _get_header_ci(headers, "cf-cache-status")
+        if isinstance(cf_cache, str) and cf_cache.upper() == "HIT":
+            raise _NonRetryableResponseError(
+                f"empty cached response body (HTTP {status}, cf-cache-status: HIT)"
+            )
+        raise ValueError(f"empty response body (HTTP {status})")
+    return raw.decode("utf-8")
+
+
+def fetch_text(
+    url: str,
+    timeout: float,
+    retries: int,
+    accept: str = "text/plain",
+) -> str:
+    """Fetch and decode one UTF-8 response with the shared retry policy."""
+    request = urllib.request.Request(
+        url,
+        headers={
+            "Accept": accept,
+            "Accept-Encoding": "gzip",
+            "User-Agent": f"shodan-domain-recon/{__version__}",
+        },
+    )
+    last_error: Exception | None = None
+
+    for attempt in range(retries + 1):
+        try:
+            # URLs are assembled only from validated domains or SHA-256 hashes.
+            with urllib.request.urlopen(request, timeout=timeout) as response:  # nosec B310
+                return _read_response_text(response)
+        except urllib.error.HTTPError as exc:
+            last_error = exc
+            should_retry = attempt < retries and retryable_http_error(exc)
+            delay = retry_delay(exc, attempt) if should_retry else 0.0
+            exc.close()
+            if not should_retry:
+                break
+            time.sleep(delay)
+        except _NonRetryableResponseError as exc:
+            last_error = exc
+            break
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            last_error = exc
+            if attempt < retries:
+                time.sleep(retry_delay(exc, attempt))
+
+    raise RuntimeError(f"could not query {url}: {last_error}")
+
+
 def fetch_json(url: str, timeout: float, retries: int) -> object:
-    """Fetch and decode one CTL JSON response with the same retry policy."""
+    """Fetch and decode one JSON response with the shared retry policy."""
     request = urllib.request.Request(
         url,
         headers={
@@ -188,15 +395,7 @@ def fetch_json(url: str, timeout: float, retries: int) -> object:
         try:
             # URLs are assembled only from validated domains or SHA-256 hashes.
             with urllib.request.urlopen(request, timeout=timeout) as response:  # nosec B310
-                raw = response.read()
-                headers = getattr(response, "headers", None)
-                encoding = headers.get("Content-Encoding") if headers else None
-                if isinstance(encoding, str) and encoding.lower() == "gzip" and raw:
-                    raw = gzip.decompress(raw)
-                if not raw or not raw.strip():
-                    status = getattr(response, "status", 200)
-                    raise ValueError(f"empty response body (HTTP {status})")
-                payload = json.loads(raw.decode("utf-8"))
+                payload = json.loads(_read_response_text(response))
             return payload
         except urllib.error.HTTPError as exc:
             last_error = exc
@@ -206,6 +405,9 @@ def fetch_json(url: str, timeout: float, retries: int) -> object:
             if not should_retry:
                 break
             time.sleep(delay)
+        except _NonRetryableResponseError as exc:
+            last_error = exc
+            break
         except (OSError, http.client.HTTPException, ValueError) as exc:
             last_error = exc
             if attempt < retries:
@@ -648,6 +850,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-o", "--output", type=Path, help="output file (default: stdout)")
     parser.add_argument("-f", "--format", choices=("txt", "json"), default="txt")
     parser.add_argument(
+        "--source",
+        choices=SOURCE_CHOICES,
+        default="auto",
+        help="passive hostname source (default: auto; Shodan CTL with automatic fallbacks)",
+    )
+    parser.add_argument(
         "--live",
         action="store_true",
         help="show only hostnames with TCP or HTTP reachability on ports 443/80",
@@ -806,6 +1014,8 @@ def _scan_process(args: argparse.Namespace, domains: list[str]) -> None:
 def scan_domains(args: argparse.Namespace, domains: list[str]) -> int:
     results: list[dict[str, object]] = []
     failed = False
+    requested_source = getattr(args, "source", "auto")
+    auto_order: tuple[str, ...] = FALLBACK_SOURCES
     for domain in domains:
         domain_started = time.monotonic()
         errors: list[str] = []
@@ -815,9 +1025,18 @@ def scan_domains(args: argparse.Namespace, domains: list[str]) -> int:
             print(f"[+] {domain} CTL hostname index: requesting", file=sys.stderr, flush=True)
         hostname_query_started = time.monotonic()
         skipped_counts: list[int] = []
+        used_source_list: list[str] = []
+        fallback_errors: list[tuple[str, str]] = []
         try:
             hostnames = fetch_hostnames(
-                domain, args.timeout, args.retries, skipped=skipped_counts
+                domain,
+                args.timeout,
+                args.retries,
+                skipped=skipped_counts,
+                source=requested_source,
+                source_order=auto_order if requested_source == "auto" else None,
+                used_source=used_source_list,
+                fallback_errors=fallback_errors,
             )
         except TypeError:
             # Compatibility with tests/callers patching fetch_hostnames(domain, timeout, retries).
@@ -837,7 +1056,7 @@ def scan_domains(args: argparse.Namespace, domains: list[str]) -> int:
             timings["total_seconds"] = round(time.monotonic() - domain_started, 3)
             results.append({
                 "domain": domain,
-                "source": "Shodan CTL",
+                "source": SOURCE_LABELS.get(requested_source, "Shodan CTL"),
                 "queried_at": utc_timestamp(),
                 "complete": False,
                 "errors": errors,
@@ -845,6 +1064,25 @@ def scan_domains(args: argparse.Namespace, domains: list[str]) -> int:
                 "hostnames": [],
             })
             continue
+        source_key = (
+            used_source_list[0]
+            if used_source_list
+            else (requested_source if requested_source in SOURCE_LABELS else "shodan")
+        )
+        source_label = SOURCE_LABELS.get(source_key, "Shodan CTL")
+        if fallback_errors:
+            failed_names = ", ".join(SOURCE_LABELS[name] for name, _ in fallback_errors)
+            print(
+                f"[!] {failed_names} unavailable for {domain}; using {source_label}",
+                file=sys.stderr,
+            )
+            if requested_source == "auto":
+                # Keep healthy sources ahead of sources that just failed for remaining domains.
+                failed_set = {name for name, _ in fallback_errors}
+                auto_order = tuple(
+                    [name for name in auto_order if name not in failed_set]
+                    + [name for name in auto_order if name in failed_set]
+                )
         timings["hostname_index_seconds"] = round(time.monotonic() - hostname_query_started, 3)
         skipped_hostnames = skipped_counts[0] if skipped_counts else 0
         if skipped_hostnames:
@@ -854,7 +1092,7 @@ def scan_domains(args: argparse.Namespace, domains: list[str]) -> int:
             )
         if args.progress:
             print(
-                f"[+] {domain} CTL hostname index: {len(hostnames)} names in "
+                f"[+] {domain} {source_label} hostname index: {len(hostnames)} names in "
                 f"{timings['hostname_index_seconds']:.3f}s",
                 file=sys.stderr,
                 flush=True,
@@ -916,7 +1154,7 @@ def scan_domains(args: argparse.Namespace, domains: list[str]) -> int:
         )
         result: dict[str, object] = {
             "domain": domain,
-            "source": "Shodan CTL",
+            "source": source_label,
             "queried_at": utc_timestamp(),
             "complete": True,
             "discovered_hostnames": discovered_hostnames,
